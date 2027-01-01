@@ -1,0 +1,1153 @@
+openapi: 3.0.3
+info:
+  title: RedForum - 赛道 B 轻量技术社区 / 校园问答平台参考 API
+  version: 1.0.0
+  description: |
+    2026-2027 红岩网校后端寒假考核 —— 赛道 B（RedForum）参考 OpenAPI 3.0.3 文档。
+
+    定位与使用说明（完整基线见 `../PROTOCOL.md`）：
+    - 本文档用于模拟真实业务场景下的前后端接口协作，面向本地开发与调试，不涉及公网部署暴露。
+    - 文档中的响应信封、字段命名（`snake_case`）、业务错误码编号、分页方式及鉴权方案均为**推荐基线（Reference Only）**，允许结合自身理解合理调整，保证全局 RESTful 语义自洽并在个人文档中写明即可。
+    - 标注 `[自由拓展]` 的接口（如基于 Redis ZSet 的热门榜单）不属于最低必做范围，可按自身节奏选做。
+    - 路由注册提示：如实现 `GET /api/v1/posts/hot`，建议注册在参数路由 `GET /api/v1/posts/{id}` 之前（或确认所用路由库静态路由优先），避免 `/hot` 被 `{id}` 捕获。
+
+servers:
+  - url: http://localhost:8080
+    description: 本地开发与调试环境
+
+tags:
+  - name: System
+    description: 系统探针（可选参考）
+  - name: Auth
+    description: 注册、登录与当前用户信息
+  - name: Posts
+    description: 帖子发布、编辑、删除、列表、详情，以及可选的热门榜单
+  - name: Interactions
+    description: 点赞与两级评论
+
+paths:
+  /healthz:
+    get:
+      tags: [System]
+      summary: 健康检查探针（可选参考）
+      description: 本地调试与服务自检端点，不套业务信封，用于检查 MySQL 与 Redis 等核心依赖连通性。
+      operationId: getHealthz
+      responses:
+        '200':
+          description: 全部核心依赖正常
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+                mysql: up
+                redis: up
+        '503':
+          description: 任一核心依赖异常
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: degraded
+                mysql: up
+                redis: down
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: 用户注册
+      description: 公开接口，创建普通用户账号（默认角色 `user`），密码入库需加盐哈希处理。
+      operationId: register
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: 注册成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '409':
+          $ref: '#/components/responses/Conflict40901Username'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: 用户登录
+      description: 公开接口，校验用户名与密码；默认参考签发 JWT Bearer Token，亦允许改为基于 Redis 的 Session/Cookie 方案。
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 登录成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/users/me:
+    get:
+      tags: [Auth]
+      summary: 获取当前登录用户信息
+      operationId: getMe
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/posts:
+    get:
+      tags: [Posts]
+      summary: 获取帖子分页列表
+      description: |
+        公开接口，支持按分类、关键词筛选及排序（默认 `latest`，亦可扩展 `hot`）；无数据时建议 `items` 返回空数组 `[]` 而非 `null`。
+        若自由拓展尝试游标分页（Cursor Pagination），可自行调整分页参数与返回结构并在个人文档中说明。
+      operationId: listPosts
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - name: category
+          in: query
+          required: false
+          description: 分类名称筛选
+          schema:
+            type: string
+        - name: keyword
+          in: query
+          required: false
+          description: 标题或正文关键词筛选
+          schema:
+            type: string
+        - name: sort
+          in: query
+          required: false
+          description: 排序方式，默认 `latest`
+          schema:
+            type: string
+            enum: [latest, hot]
+            default: latest
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostPageEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+    post:
+      tags: [Posts]
+      summary: 发布新帖子
+      operationId: createPost
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertPostRequest'
+      responses:
+        '201':
+          description: 发帖成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostDetailEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  # 静态路由 /api/v1/posts/hot 建议注册在参数路由 /api/v1/posts/{id} 之前
+  /api/v1/posts/hot:
+    get:
+      tags: [Posts]
+      summary: '[自由拓展] 获取热门帖子榜'
+      description: |
+        自由拓展接口：公开返回基于 Redis ZSet 维护的热门帖子排行榜（如按浏览量、点赞数加权计算）。
+        路由提示：请确保该静态路由不会被 `/api/v1/posts/{id}` 参数路由捕获。
+      operationId: listHotPosts
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数，默认 10，范围 1~50
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Cache:
+              $ref: '#/components/headers/X-Cache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HotPostListEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/posts/{id}:
+    get:
+      tags: [Posts]
+      summary: 获取帖子详情
+      description: |
+        公开接口，支持可选鉴权（携带有效凭证时返回当前用户的 `liked` 状态；未登录时 `liked` 为 `false`）。
+        Cache-Aside 缓存核心接口：建议落地空值防穿透、热点 Key 防击穿（如 `singleflight`），并在改帖/删帖时做好缓存失效；可配合可选响应头 `X-Cache` 观察命中情况。
+      operationId: getPostById
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PostIdParam'
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Cache:
+              $ref: '#/components/headers/X-Cache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostDetailEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+    put:
+      tags: [Posts]
+      summary: 编辑帖子
+      description: 需校验资源归属权，仅帖子作者本人可编辑（越权操作推荐返回 `403`，参考业务码 `40301`）。更新成功后需触发该帖详情缓存失效。
+      operationId: updatePost
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PostIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertPostRequest'
+      responses:
+        '200':
+          description: 编辑成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostDetailEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+    delete:
+      tags: [Posts]
+      summary: 删除帖子
+      description: 需校验资源归属权，仅帖子作者本人可删除（越权操作推荐返回 `403`，参考业务码 `40301`）。删除成功后需触发该帖详情缓存失效；若实现了自由拓展热榜，建议一并清理热榜成员。
+      operationId: deletePost
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PostIdParam'
+      responses:
+        '200':
+          description: 删除成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmptyEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/posts/{id}/like:
+    post:
+      tags: [Interactions]
+      summary: 给帖子点赞
+      description: |
+        需登录。重复点赞时推荐返回 `409`（参考业务码 `40901`），或按幂等语义返回当前状态；无论哪种实现，都需保证并发点赞下 `like_count` 计数准确、不重复累加。
+      operationId: likePost
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PostIdParam'
+      responses:
+        '200':
+          description: 点赞成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LikeEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '409':
+          $ref: '#/components/responses/Conflict40901Like'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+    delete:
+      tags: [Interactions]
+      summary: 取消帖子点赞
+      description: 需登录。取消当前用户对该帖子的点赞，并发取消下需保证 `like_count` 不会多减或出现负数。
+      operationId: unlikePost
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PostIdParam'
+      responses:
+        '200':
+          description: 取消点赞成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnlikeEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/posts/{id}/comments:
+    get:
+      tags: [Interactions]
+      summary: 获取帖子评论列表
+      description: 公开接口，分页返回该帖子的评论列表（推荐通过 `parent_id` 表达一/二级评论关系，`0` 表示一级评论）。
+      operationId: listComments
+      parameters:
+        - $ref: '#/components/parameters/PostIdParam'
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommentPageEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+    post:
+      tags: [Interactions]
+      summary: 发表评论或回复
+      description: 需登录。`parent_id` 省略或为 `0` 表示一级评论；传入有效父评论 ID 表示回复该评论（做到一级或二级回复即可，无需强求无限嵌套树）。
+      operationId: createComment
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PostIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCommentRequest'
+      responses:
+        '201':
+          description: 评论发表成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommentEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: '默认参考方式：通过 `Authorization: Bearer <access_token>` 传递 Token（亦允许自行改为 Cookie + Session 鉴权）'
+
+  headers:
+    X-Request-ID:
+      description: 推荐返回的请求追踪 ID，便于与服务端日志对照排错
+      required: false
+      schema:
+        type: string
+        example: req_01JABC123XYZ
+    X-Cache:
+      description: 可选缓存命中标识，方便调试缓存策略
+      required: false
+      schema:
+        type: string
+        enum: [L1-HIT, L2-HIT, MISS, BYPASS]
+    X-RateLimit-Remaining:
+      description: 可选当前限流窗口剩余配额（非负整数字符串）
+      required: false
+      schema:
+        type: string
+        example: '19'
+
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      required: false
+      description: 页码，默认 1，最小 1
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        default: 1
+    PageSizeParam:
+      name: page_size
+      in: query
+      required: false
+      description: 每页条数，默认 20，推荐范围 1~100
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 100
+        default: 20
+    PostIdParam:
+      name: id
+      in: path
+      required: true
+      description: 帖子 ID
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+
+  schemas:
+    EmptyObject:
+      type: object
+      additionalProperties: false
+      example: {}
+
+    HealthResponse:
+      type: object
+      required: [status, mysql, redis]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        mysql:
+          type: string
+          enum: [up, down]
+        redis:
+          type: string
+          enum: [up, down]
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: 参考业务错误码（可按自定义编码体系调整）
+          example: 40001
+        message:
+          type: string
+          example: invalid request parameters
+        data:
+          type: object
+          nullable: true
+          example: {}
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    EmptyEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/EmptyObject'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    RegisterRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 32
+          example: redrock_bob
+        password:
+          type: string
+          minLength: 8
+          maxLength: 64
+          example: Passw0rd123
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: redrock_bob
+        password:
+          type: string
+          example: Passw0rd123
+
+    User:
+      type: object
+      required: [id, username, role, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        username:
+          type: string
+          example: redrock_bob
+        role:
+          type: string
+          enum: [user, admin]
+          example: user
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-01T12:00:00+08:00'
+
+    LoginData:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        token_type:
+          type: string
+          enum: [Bearer]
+          example: Bearer
+        expires_in:
+          type: integer
+          format: int64
+          example: 7200
+        user:
+          $ref: '#/components/schemas/User'
+
+    UserEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/User'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    LoginEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/LoginData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    UpsertPostRequest:
+      type: object
+      required: [title, content, category]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: Go 中如何用 singleflight 防止缓存击穿
+        content:
+          type: string
+          minLength: 1
+          maxLength: 50000
+          example: 本文将结合 Redis Cache-Aside 实践拆解热点 Key 过期时的并发回源问题……
+        category:
+          type: string
+          minLength: 1
+          maxLength: 32
+          example: backend
+        tags:
+          type: array
+          maxItems: 5
+          items:
+            type: string
+          example: [go, redis, cache]
+
+    PostSummary:
+      type: object
+      required:
+        - id
+        - title
+        - summary
+        - category
+        - tags
+        - author_id
+        - author_name
+        - view_count
+        - like_count
+        - comment_count
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 10
+        title:
+          type: string
+          example: Go 中如何用 singleflight 防止缓存击穿
+        summary:
+          type: string
+          example: 结合 Redis Cache-Aside 实践拆解热点 Key 过期时的并发回源问题……
+        category:
+          type: string
+          example: backend
+        tags:
+          type: array
+          items:
+            type: string
+          example: [go, redis, cache]
+        author_id:
+          type: integer
+          format: int64
+          example: 1
+        author_name:
+          type: string
+          example: redrock_bob
+        view_count:
+          type: integer
+          format: int64
+          example: 320
+        like_count:
+          type: integer
+          format: int64
+          example: 24
+        comment_count:
+          type: integer
+          format: int64
+          example: 6
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-02T09:30:00+08:00'
+        updated_at:
+          type: string
+          format: date-time
+          example: '2027-02-02T10:00:00+08:00'
+
+    PostDetail:
+      allOf:
+        - $ref: '#/components/schemas/PostSummary'
+        - type: object
+          required: [content, liked]
+          properties:
+            content:
+              type: string
+              example: 本文将结合 Redis Cache-Aside 实践拆解热点 Key 过期时的并发回源问题……
+            liked:
+              type: boolean
+              example: false
+
+    HotPostItem:
+      type: object
+      required: [post_id, title, category, hot_score, view_count, like_count]
+      properties:
+        post_id:
+          type: integer
+          format: int64
+          example: 10
+        title:
+          type: string
+          example: Go 中如何用 singleflight 防止缓存击穿
+        category:
+          type: string
+          example: backend
+        hot_score:
+          type: number
+          example: 156.4
+        view_count:
+          type: integer
+          format: int64
+          example: 320
+        like_count:
+          type: integer
+          format: int64
+          example: 24
+
+    LikeResult:
+      type: object
+      required: [liked, like_count]
+      properties:
+        liked:
+          type: boolean
+          enum: [true]
+          example: true
+        like_count:
+          type: integer
+          format: int64
+          example: 25
+
+    UnlikeResult:
+      type: object
+      required: [liked, like_count]
+      properties:
+        liked:
+          type: boolean
+          enum: [false]
+          example: false
+        like_count:
+          type: integer
+          format: int64
+          example: 24
+
+    Comment:
+      type: object
+      required: [id, post_id, user_id, username, content, parent_id, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 501
+        post_id:
+          type: integer
+          format: int64
+          example: 10
+        user_id:
+          type: integer
+          format: int64
+          example: 2
+        username:
+          type: string
+          example: redrock_carol
+        content:
+          type: string
+          example: 写得很清楚，补充一下空值缓存的 TTL 建议设短一点。
+        parent_id:
+          type: integer
+          format: int64
+          description: 父评论 ID，`0` 表示一级评论
+          example: 0
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-02T11:15:00+08:00'
+
+    CreateCommentRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          example: 写得很清楚，补充一下空值缓存的 TTL 建议设短一点。
+        parent_id:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 0
+          description: 父评论 ID，省略或为 `0` 表示一级评论
+          example: 0
+
+    PostPageData:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PostSummary'
+        total:
+          type: integer
+          format: int64
+          example: 1
+        page:
+          type: integer
+          format: int32
+          example: 1
+        page_size:
+          type: integer
+          format: int32
+          example: 20
+
+    PostPageEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/PostPageData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    PostDetailEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/PostDetail'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    HotPostListData:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/HotPostItem'
+
+    HotPostListEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/HotPostListData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    LikeEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/LikeResult'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    UnlikeEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/UnlikeResult'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    CommentPageData:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Comment'
+        total:
+          type: integer
+          format: int64
+          example: 1
+        page:
+          type: integer
+          format: int32
+          example: 1
+        page_size:
+          type: integer
+          format: int32
+          example: 20
+
+    CommentPageEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/CommentPageData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    CommentEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/Comment'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+  responses:
+    BadRequest400:
+      description: 参数校验失败（参考业务码 40001）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40001
+            message: invalid request parameters
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Unauthorized401:
+      description: 未登录、凭证失效或账号密码错误（参考业务码 40101）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40101
+            message: unauthorized or invalid credentials
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Forbidden403:
+      description: 无权访问（仅作者可编辑或删除，参考业务码 40301）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40301
+            message: permission denied
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    NotFound404:
+      description: 资源不存在（参考业务码 40401）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40401
+            message: resource not found
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Conflict40901Username:
+      description: 用户名已存在（参考业务码 40901）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40901
+            message: username already exists
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Conflict40901Like:
+      description: 重复点赞（参考业务码 40901）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40901
+            message: post already liked
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    InternalError500:
+      description: 服务端内部异常（参考业务码 50000，严禁向客户端泄露 SQL 原文或堆栈）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 50000
+            message: internal server error
+            data: {}
+            request_id: req_01JABC123XYZ

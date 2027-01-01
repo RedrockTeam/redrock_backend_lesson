@@ -1,0 +1,1204 @@
+openapi: 3.0.3
+info:
+  title: RedTicket - 赛道 A 高并发校园活动预约与抢票系统参考 API
+  version: 1.0.0
+  description: |
+    2026-2027 红岩网校后端寒假考核 —— 赛道 A（RedTicket）参考 OpenAPI 3.0.3 文档。
+
+    定位与使用说明（完整基线见 `../PROTOCOL.md`）：
+    - 本文档用于模拟真实业务场景下的前后端接口协作，面向本地开发与调试，不涉及公网部署暴露。
+    - 文档中的响应信封、字段命名（`snake_case`）、业务错误码编号及鉴权方案均为**推荐基线（Reference Only）**，允许结合自身设计合理调整，保证全局 RESTful 语义自洽并在个人文档中写明即可。
+    - 标注 `[自由拓展]` 的接口（如订单确认/取消状态流转）不属于最低必做范围，可按自身节奏选做；若不做待确认超时流程，抢票成功后可直接生成 `CONFIRMED` 状态订单且省略 `expires_at`。
+    - 路由注册提示：`GET /api/v1/events/hot` 建议注册在参数路由 `GET /api/v1/events/{id}` 之前（或确认所用路由库静态路由优先），避免 `/hot` 被 `{id}` 捕获。
+
+servers:
+  - url: http://localhost:8080
+    description: 本地开发与调试环境
+
+tags:
+  - name: System
+    description: 系统探针（可选参考）
+  - name: Auth
+    description: 注册、登录与当前用户信息
+  - name: Events
+    description: 校园活动发布、查询、详情与热榜
+  - name: Orders
+    description: 抢票预约、订单查询，以及可选的确认/取消状态流转
+
+paths:
+  /healthz:
+    get:
+      tags: [System]
+      summary: 健康检查探针（可选参考）
+      description: 本地调试与服务自检端点，不套业务信封，用于检查 MySQL 与 Redis 等核心依赖连通性。
+      operationId: getHealthz
+      responses:
+        '200':
+          description: 全部核心依赖正常
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+                mysql: up
+                redis: up
+        '503':
+          description: 任一核心依赖异常
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: degraded
+                mysql: up
+                redis: down
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: 用户注册
+      description: 公开接口，创建普通用户账号（默认角色 `user`），密码入库需加盐哈希处理。
+      operationId: register
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: 注册成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '409':
+          $ref: '#/components/responses/Conflict40901Username'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: 用户登录
+      description: 公开接口，校验用户名与密码；默认参考签发 JWT Bearer Token，亦允许改为基于 Redis 的 Session/Cookie 方案。
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 登录成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/users/me:
+    get:
+      tags: [Auth]
+      summary: 获取当前登录用户信息
+      operationId: getMe
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/admin/events:
+    post:
+      tags: [Events]
+      summary: 管理员发布校园活动
+      description: |
+        仅管理员（如 `role == "admin"`）可调用，普通用户调用建议返回 `403`（参考业务码 `40301`）。
+        时间逻辑校验：`sale_start_at < sale_end_at < event_at`，不满足时返回 `400`。
+      operationId: createAdminEvent
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateEventRequest'
+      responses:
+        '201':
+          description: 活动创建成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/events:
+    get:
+      tags: [Events]
+      summary: 获取活动分页列表
+      description: 公开接口，支持按活动状态与关键词筛选；无数据时建议 `items` 返回空数组 `[]` 而非 `null`。
+      operationId: listEvents
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - name: status
+          in: query
+          required: false
+          description: 活动状态筛选
+          schema:
+            $ref: '#/components/schemas/EventStatus'
+        - name: keyword
+          in: query
+          required: false
+          description: 标题或地点关键词筛选
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventPageEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  # 静态路由 /api/v1/events/hot 建议注册在参数路由 /api/v1/events/{id} 之前
+  /api/v1/events/hot:
+    get:
+      tags: [Events]
+      summary: 获取活动热榜（推荐 Redis 场景之一）
+      description: |
+        公开接口，返回按热度排序的活动列表（推荐基于 Redis ZSet 维护；可与详情缓存、抢票限流择一或多项落地）。
+        路由提示：请确保该静态路由不会被 `/api/v1/events/{id}` 参数路由捕获。
+      operationId: listHotEvents
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数，默认 10，范围 1~50
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Cache:
+              $ref: '#/components/headers/X-Cache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HotEventListEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/events/{id}:
+    get:
+      tags: [Events]
+      summary: 获取活动详情
+      description: 公开接口，适合作为 Cache-Aside 缓存实践入口，可配合可选响应头 `X-Cache` 观察命中情况。
+      operationId: getEventById
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 活动 ID
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Cache:
+              $ref: '#/components/headers/X-Cache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/events/{id}/reserve:
+    post:
+      tags: [Orders]
+      summary: 抢票 / 预约活动名额
+      description: |
+        高并发防超卖核心接口，默认单次预约 1 张：
+        - 并发下不得超卖（剩余库存永不为负，有效订单总数不超过总库存）；
+        - 同一用户对同一活动仅允许存在 1 张有效订单；
+        - 若实现了自由拓展的订单状态流转，创建后为 `PENDING` 并附带 `expires_at`；若未做二级确认流程，可直接生成 `CONFIRMED` 订单；
+        - 可选支持 `X-Idempotency-Key` 幂等键防重试重复下单。
+      operationId: reserveEvent
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 活动 ID
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: X-Idempotency-Key
+          in: header
+          required: false
+          description: 可选幂等键（自由拓展），用于防止超时重试产生重复请求
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmptyObject'
+      responses:
+        '201':
+          description: 预约成功，返回新建订单
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '409':
+          description: 业务冲突（参考业务码：40901 已有有效订单 / 40902 库存不足 / 40903 不在售票时间窗）
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                duplicate_order:
+                  summary: 已有有效订单
+                  value:
+                    code: 40901
+                    message: you already have an active order for this event
+                    data: {}
+                    request_id: req_01JABC123XYZ
+                out_of_stock:
+                  summary: 库存不足
+                  value:
+                    code: 40902
+                    message: event is sold out
+                    data: {}
+                    request_id: req_01JABC123XYZ
+                invalid_sale_window:
+                  summary: 不在售票时间窗
+                  value:
+                    code: 40903
+                    message: event is not currently on sale
+                    data: {}
+                    request_id: req_01JABC123XYZ
+        '429':
+          $ref: '#/components/responses/TooManyRequests429'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/orders:
+    get:
+      tags: [Orders]
+      summary: 获取当前登录用户的订单列表
+      description: 仅返回当前登录用户自己的订单，支持按订单状态筛选与分页。
+      operationId: listMyOrders
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 订单状态筛选
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPageEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/orders/{order_no}:
+    get:
+      tags: [Orders]
+      summary: 获取单笔订单详情
+      description: 需做好资源归属权校验，非订单所有者访问应拒绝（推荐返回 `403`）。
+      operationId: getOrderByNo
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: order_no
+          in: path
+          required: true
+          description: 订单号
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/orders/{order_no}/confirm:
+    post:
+      tags: [Orders]
+      summary: '[自由拓展] 确认订单'
+      description: |
+        自由拓展接口（订单状态流转）：仅订单所有者可操作，将未过期的 `PENDING` 订单流转为 `CONFIRMED`。
+        若订单已过期或已取消，建议返回 `409`（参考业务码 `40903`）。
+      operationId: confirmOrder
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: order_no
+          in: path
+          required: true
+          description: 订单号
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: 订单确认成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderConfirmEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '409':
+          $ref: '#/components/responses/Conflict40903OrderConfirm'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/orders/{order_no}/cancel:
+    post:
+      tags: [Orders]
+      summary: '[自由拓展] 取消订单并回补库存'
+      description: |
+        自由拓展接口（订单状态流转）：仅订单所有者可操作，取消后状态变更为 `CANCELLED` 并归还 1 张库存，且允许该用户重新预约。
+        并发安全要点：同一订单并发收到多次取消请求时，应通过条件更新或行锁保证仅回补一次库存，避免库存双加。
+      operationId: cancelOrder
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: order_no
+          in: path
+          required: true
+          description: 订单号
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: 订单取消成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderCancelEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '409':
+          $ref: '#/components/responses/Conflict40903OrderCancel'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: '默认参考方式：通过 `Authorization: Bearer <access_token>` 传递 Token（亦允许自行改为 Cookie + Session 鉴权）'
+
+  headers:
+    X-Request-ID:
+      description: 推荐返回的请求追踪 ID，便于与服务端日志对照排错
+      required: false
+      schema:
+        type: string
+        example: req_01JABC123XYZ
+    X-Cache:
+      description: 可选缓存命中标识，方便调试缓存策略
+      required: false
+      schema:
+        type: string
+        enum: [L1-HIT, L2-HIT, MISS, BYPASS]
+    X-RateLimit-Remaining:
+      description: 可选当前限流窗口剩余配额（非负整数字符串）
+      required: false
+      schema:
+        type: string
+        example: '9'
+
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      required: false
+      description: 页码，默认 1，最小 1
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        default: 1
+    PageSizeParam:
+      name: page_size
+      in: query
+      required: false
+      description: 每页条数，默认 20，推荐范围 1~100
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 100
+        default: 20
+
+  schemas:
+    EmptyObject:
+      type: object
+      additionalProperties: false
+      example: {}
+
+    HealthResponse:
+      type: object
+      required: [status, mysql, redis]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        mysql:
+          type: string
+          enum: [up, down]
+        redis:
+          type: string
+          enum: [up, down]
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: 参考业务错误码（可按自定义编码体系调整）
+          example: 40001
+        message:
+          type: string
+          example: invalid request parameters
+        data:
+          type: object
+          nullable: true
+          example: {}
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    RegisterRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 32
+          example: redrock_alice
+        password:
+          type: string
+          minLength: 8
+          maxLength: 64
+          example: Passw0rd123
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: redrock_alice
+        password:
+          type: string
+          example: Passw0rd123
+
+    User:
+      type: object
+      required: [id, username, role, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        username:
+          type: string
+          example: redrock_alice
+        role:
+          type: string
+          enum: [user, admin]
+          example: user
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-01T12:00:00+08:00'
+
+    LoginData:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        token_type:
+          type: string
+          enum: [Bearer]
+          example: Bearer
+        expires_in:
+          type: integer
+          format: int64
+          example: 7200
+        user:
+          $ref: '#/components/schemas/User'
+
+    UserEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/User'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    LoginEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/LoginData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    EventStatus:
+      type: string
+      enum: [UPCOMING, ON_SALE, ENDED]
+
+    OrderStatus:
+      type: string
+      enum: [PENDING, CONFIRMED, CANCELLED]
+
+    CreateEventRequest:
+      type: object
+      required: [title, location, total_stock, sale_start_at, sale_end_at, event_at]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: 2027 红岩网校春季技术沙龙
+        description:
+          type: string
+          default: ''
+          example: 面向全校同学的 Go 后端与系统入门分享
+        location:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: 逸夫楼学术报告厅
+        total_stock:
+          type: integer
+          format: int32
+          minimum: 1
+          example: 200
+        sale_start_at:
+          type: string
+          format: date-time
+          example: '2027-02-10T10:00:00+08:00'
+        sale_end_at:
+          type: string
+          format: date-time
+          example: '2027-02-15T18:00:00+08:00'
+        event_at:
+          type: string
+          format: date-time
+          example: '2027-02-20T14:00:00+08:00'
+
+    Event:
+      type: object
+      required:
+        - id
+        - title
+        - description
+        - location
+        - total_stock
+        - remaining_stock
+        - sale_start_at
+        - sale_end_at
+        - event_at
+        - status
+        - created_at
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 101
+        title:
+          type: string
+          example: 2027 红岩网校春季技术沙龙
+        description:
+          type: string
+          example: 面向全校同学的 Go 后端与系统入门分享
+        location:
+          type: string
+          example: 逸夫楼学术报告厅
+        total_stock:
+          type: integer
+          format: int32
+          example: 200
+        remaining_stock:
+          type: integer
+          format: int32
+          example: 142
+        sale_start_at:
+          type: string
+          format: date-time
+          example: '2027-02-10T10:00:00+08:00'
+        sale_end_at:
+          type: string
+          format: date-time
+          example: '2027-02-15T18:00:00+08:00'
+        event_at:
+          type: string
+          format: date-time
+          example: '2027-02-20T14:00:00+08:00'
+        status:
+          $ref: '#/components/schemas/EventStatus'
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-01T12:00:00+08:00'
+
+    HotEventItem:
+      type: object
+      required: [event_id, title, hot_score, remaining_stock, status]
+      properties:
+        event_id:
+          type: integer
+          format: int64
+          example: 101
+        title:
+          type: string
+          example: 2027 红岩网校春季技术沙龙
+        hot_score:
+          type: number
+          example: 98.5
+        remaining_stock:
+          type: integer
+          format: int32
+          example: 142
+        status:
+          $ref: '#/components/schemas/EventStatus'
+
+    Order:
+      type: object
+      required:
+        - order_no
+        - event_id
+        - event_title
+        - user_id
+        - status
+        - created_at
+        - updated_at
+      properties:
+        order_no:
+          type: string
+          example: ORD202702101000010001
+        event_id:
+          type: integer
+          format: int64
+          example: 101
+        event_title:
+          type: string
+          example: 2027 红岩网校春季技术沙龙
+        user_id:
+          type: integer
+          format: int64
+          example: 1
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 待确认订单过期时间（仅实现 PENDING 状态流转时需要）
+          example: '2027-02-10T10:15:00+08:00'
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-10T10:00:01+08:00'
+        updated_at:
+          type: string
+          format: date-time
+          example: '2027-02-10T10:00:01+08:00'
+
+    OrderConfirmResult:
+      type: object
+      required: [order_no, status, updated_at]
+      properties:
+        order_no:
+          type: string
+          example: ORD202702101000010001
+        status:
+          type: string
+          enum: [CONFIRMED]
+          example: CONFIRMED
+        updated_at:
+          type: string
+          format: date-time
+          example: '2027-02-10T10:02:00+08:00'
+
+    OrderCancelResult:
+      type: object
+      required: [order_no, status, updated_at]
+      properties:
+        order_no:
+          type: string
+          example: ORD202702101000010001
+        status:
+          type: string
+          enum: [CANCELLED]
+          example: CANCELLED
+        updated_at:
+          type: string
+          format: date-time
+          example: '2027-02-10T10:05:00+08:00'
+
+    EventEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/Event'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    EventPageData:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+        total:
+          type: integer
+          format: int64
+          example: 1
+        page:
+          type: integer
+          format: int32
+          example: 1
+        page_size:
+          type: integer
+          format: int32
+          example: 20
+
+    EventPageEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/EventPageData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    HotEventListData:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/HotEventItem'
+
+    HotEventListEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/HotEventListData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    OrderEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/Order'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    OrderPageData:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        total:
+          type: integer
+          format: int64
+          example: 1
+        page:
+          type: integer
+          format: int32
+          example: 1
+        page_size:
+          type: integer
+          format: int32
+          example: 20
+
+    OrderPageEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/OrderPageData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    OrderConfirmEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/OrderConfirmResult'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    OrderCancelEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/OrderCancelResult'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+  responses:
+    BadRequest400:
+      description: 参数校验失败（参考业务码 40001）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40001
+            message: invalid request parameters
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Unauthorized401:
+      description: 未登录、凭证失效或账号密码错误（参考业务码 40101）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40101
+            message: unauthorized or invalid credentials
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Forbidden403:
+      description: 无权访问（角色不符或越权操作他人资源，参考业务码 40301）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40301
+            message: permission denied
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    NotFound404:
+      description: 资源不存在（参考业务码 40401）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40401
+            message: resource not found
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Conflict40901Username:
+      description: 用户名已存在（参考业务码 40901）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40901
+            message: username already exists
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Conflict40903OrderConfirm:
+      description: 订单状态流转非法（订单已过期或已取消，参考业务码 40903）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40903
+            message: order is expired or already cancelled
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Conflict40903OrderCancel:
+      description: 订单状态流转非法（已取消或活动已开始，参考业务码 40903）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40903
+            message: order already cancelled or event already started
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    TooManyRequests429:
+      description: 触发限流（参考业务码 42901）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 42901
+            message: too many requests
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    InternalError500:
+      description: 服务端内部异常（参考业务码 50000，严禁向客户端泄露 SQL 原文或堆栈）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 50000
+            message: internal server error
+            data: {}
+            request_id: req_01JABC123XYZ

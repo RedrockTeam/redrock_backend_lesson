@@ -1,0 +1,917 @@
+openapi: 3.0.3
+info:
+  title: RedLink - 赛道 C 高吞吐短链与实时流量分析引擎参考 API
+  version: 1.0.0
+  description: |
+    2026-2027 红岩网校后端寒假考核 —— 赛道 C（RedLink）参考 OpenAPI 3.0.3 文档。
+
+    定位与使用说明（完整基线见 `../PROTOCOL.md`）：
+    - 本文档用于模拟真实业务场景下的前后端接口协作，面向本地开发与调试，不涉及公网部署暴露。
+    - 除 `GET /healthz` 与根路径重定向 `GET /{code}` 外，业务接口推荐挂载于 `/api/v1` 并返回统一 JSON 信封。
+    - 文档中的字段命名（`snake_case`）、业务错误码编号、统计时间窗口参数（`days` 或 `from`/`to`）及鉴权方案均为**推荐基线（Reference Only）**，允许结合自身理解合理调整，保证全局 RESTful 语义自洽并在个人文档中写明即可。
+    - **保留路径与路由顺序提示**：
+      1. 保留前缀 `api` 与 `healthz` 应禁止被 `custom_code` 占用（命中时建议返回 `400`）；
+      2. `GET /api/v1/links/hot` 建议注册在参数路由 `/api/v1/links/{code}` 之前（或确认静态路由优先），避免 `/hot` 被 `{code}` 捕获；
+      3. 根路径重定向 `GET /{code}` 需与 `/healthz` 和 `/api/v1/*` 明确隔离，防止拦截系统与业务接口。
+
+servers:
+  - url: http://localhost:8080
+    description: 本地开发与调试环境
+
+tags:
+  - name: System
+    description: 系统探针（可选参考）
+  - name: Auth
+    description: 注册、登录与当前用户信息
+  - name: Links
+    description: 短链生成、管理、热榜与流量统计
+  - name: Redirect
+    description: 根路径短链重定向热路径
+
+paths:
+  /healthz:
+    get:
+      tags: [System]
+      summary: 健康检查探针（可选参考）
+      description: 本地调试与服务自检端点，不套业务信封，用于检查 MySQL 与 Redis 等核心依赖连通性。
+      operationId: getHealthz
+      responses:
+        '200':
+          description: 全部核心依赖正常
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+                mysql: up
+                redis: up
+        '503':
+          description: 任一核心依赖异常
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: degraded
+                mysql: up
+                redis: down
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: 用户注册
+      description: 公开接口，创建普通用户账号（默认角色 `user`），密码入库需加盐哈希处理。
+      operationId: register
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: 注册成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '409':
+          $ref: '#/components/responses/Conflict40901Username'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: 用户登录
+      description: 公开接口，校验用户名与密码；默认参考签发 JWT Bearer Token，亦允许改为基于 Redis 的 Session/Cookie 方案。
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 登录成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/users/me:
+    get:
+      tags: [Auth]
+      summary: 获取当前登录用户信息
+      operationId: getMe
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/links:
+    post:
+      tags: [Links]
+      summary: 创建短链
+      description: |
+        将合法的 `http` / `https` 长链转换为短链（Base62 发号器或可控哈希并处理碰撞），支持可选自定义短码（`custom_code`）与过期时间（`expire_at`）。
+        - 保留前缀/关键字 `api` 与 `healthz`（不区分大小写）应禁止作为 `custom_code` 使用，命中或 URL 非法时推荐返回 `400`（参考业务码 `40001`）；
+        - `custom_code` 已被占用时推荐返回 `409`（参考业务码 `40901`）。
+      operationId: createLink
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLinkRequest'
+      responses:
+        '201':
+          description: 短链创建成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '409':
+          $ref: '#/components/responses/Conflict40901Code'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+    get:
+      tags: [Links]
+      summary: 获取当前用户的短链列表
+      description: 仅返回当前登录用户创建的短链，支持按状态筛选与分页；无数据时建议 `items` 返回空数组 `[]` 而非 `null`。
+      operationId: listMyLinks
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - name: status
+          in: query
+          required: false
+          description: 短链状态筛选
+          schema:
+            $ref: '#/components/schemas/LinkStatus'
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkPageEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  # 静态路由 /api/v1/links/hot 建议注册在参数路由 /api/v1/links/{code} 之前
+  /api/v1/links/hot:
+    get:
+      tags: [Links]
+      summary: 获取热门短链榜
+      description: |
+        公开接口，返回点击量最高的热门短链排行（推荐基于 Redis ZSet 维护）。
+        路由提示：请确保该静态路由不会被 `/api/v1/links/{code}` 参数路由捕获。
+      operationId: listHotLinks
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数，默认 10，范围 1~50
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Cache:
+              $ref: '#/components/headers/X-Cache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HotLinkListEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/links/{code}:
+    delete:
+      tags: [Links]
+      summary: 停用 / 删除短链
+      description: 需校验资源归属权，仅短链创建者可操作（越权访问推荐返回 `403`，参考业务码 `40301`）。操作后需同步失效或更新热路径缓存，使后续访问返回 `410 Gone` 或明确提示。
+      operationId: deleteLink
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ShortCodeParam'
+      responses:
+        '200':
+          description: 停用 / 删除成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmptyEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  /api/v1/links/{code}/stats:
+    get:
+      tags: [Links]
+      summary: 获取单条短链的流量统计
+      description: |
+        需校验资源归属权，仅短链创建者可查看（越权访问推荐返回 `403`，参考业务码 `40301`）。
+        - 基础统计需返回该短链的 `pv` 与 `uv`（推荐使用 Redis 计数 + HyperLogLog / Set 统计 UV）；
+        - `daily_series` 与 `top_referers` 属于自由拓展参考字段（实现异步访问日志采集后可返回）；
+        - 时间窗口参数可采用参考的 `days`，亦允许自行改为 `from` / `to` 日期范围参数。
+      operationId: getLinkStats
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ShortCodeParam'
+        - name: days
+          in: query
+          required: false
+          description: 参考统计时间窗口（天），默认 7，范围 1~30（亦允许自行改为 from / to 参数）
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 30
+            default: 7
+      responses:
+        '200':
+          description: 查询成功
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkStatsEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest400'
+        '401':
+          $ref: '#/components/responses/Unauthorized401'
+        '403':
+          $ref: '#/components/responses/Forbidden403'
+        '404':
+          $ref: '#/components/responses/NotFound404'
+        '500':
+          $ref: '#/components/responses/InternalError500'
+
+  # 根路径 /{code} 为非 JSON 跳转端点，保留路径 /healthz 与 /api/* 禁止被其拦截
+  /{code}:
+    get:
+      tags: [Redirect]
+      summary: 短链重定向（默认 302，可配置 301）
+      description: |
+        短链核心跳转端点（公开，标准 HTTP 重定向而非 JSON 信封响应）。
+        - 有效短链默认返回 `302 Found`（亦可支持配置为 `301 Moved Permanently`）并通过 `Location` 响应头指向 `original_url`；
+        - 热路径优先命中缓存（建议配合可选 `X-Cache` 响应头便于调试），需防范大量随机不存在短码引起的缓存穿透（空值短 TTL 缓存或布隆过滤器）；
+        - 短码不存在返回 `404 Not Found`，短链已过期或已停用返回 `410 Gone`（或明确提示）；
+        - **自由拓展建议**：通过 Goroutine + Channel 异步采集访问日志（时间、IP、User-Agent、Referer）并定时/定量攒批落库，避免同步写库拖慢跳转响应。
+      operationId: redirectByCode
+      parameters:
+        - $ref: '#/components/parameters/ShortCodeParam'
+      responses:
+        '302':
+          description: 临时重定向至原始长链（推荐默认，便于统计每次访问）
+          headers:
+            Location:
+              description: 目标原始 URL
+              required: true
+              schema:
+                type: string
+                format: uri
+                example: https://github.com/RedrockTeam/redrock_backend_lesson
+            X-Cache:
+              $ref: '#/components/headers/X-Cache'
+        '301':
+          description: 永久重定向至原始长链（可选配置模式）
+          headers:
+            Location:
+              description: 目标原始 URL
+              required: true
+              schema:
+                type: string
+                format: uri
+                example: https://github.com/RedrockTeam/redrock_backend_lesson
+            X-Cache:
+              $ref: '#/components/headers/X-Cache'
+        '404':
+          description: 短码不存在
+        '410':
+          description: 短链已过期或已停用
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: '默认参考方式：通过 `Authorization: Bearer <access_token>` 传递 Token（亦允许自行改为 Cookie + Session 鉴权）'
+
+  headers:
+    X-Request-ID:
+      description: 推荐返回的请求追踪 ID，便于与服务端日志对照排错
+      required: false
+      schema:
+        type: string
+        example: req_01JABC123XYZ
+    X-Cache:
+      description: 可选缓存命中标识，方便调试缓存策略
+      required: false
+      schema:
+        type: string
+        enum: [L1-HIT, L2-HIT, MISS, BYPASS]
+    X-RateLimit-Remaining:
+      description: 可选当前限流窗口剩余配额（非负整数字符串）
+      required: false
+      schema:
+        type: string
+        example: '49'
+
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      required: false
+      description: 页码，默认 1，最小 1
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        default: 1
+    PageSizeParam:
+      name: page_size
+      in: query
+      required: false
+      description: 每页条数，默认 20，推荐范围 1~100
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 100
+        default: 20
+    ShortCodeParam:
+      name: code
+      in: path
+      required: true
+      description: 短链码（不含保留前缀 `api`、`healthz`）
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 32
+        example: go2027
+
+  schemas:
+    EmptyObject:
+      type: object
+      additionalProperties: false
+      example: {}
+
+    HealthResponse:
+      type: object
+      required: [status, mysql, redis]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        mysql:
+          type: string
+          enum: [up, down]
+        redis:
+          type: string
+          enum: [up, down]
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: 参考业务错误码（可按自定义编码体系调整）
+          example: 40001
+        message:
+          type: string
+          example: invalid request parameters
+        data:
+          type: object
+          nullable: true
+          example: {}
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    EmptyEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/EmptyObject'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    RegisterRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 32
+          example: redrock_dave
+        password:
+          type: string
+          minLength: 8
+          maxLength: 64
+          example: Passw0rd123
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: redrock_dave
+        password:
+          type: string
+          example: Passw0rd123
+
+    User:
+      type: object
+      required: [id, username, role, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        username:
+          type: string
+          example: redrock_dave
+        role:
+          type: string
+          enum: [user, admin]
+          example: user
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-01T12:00:00+08:00'
+
+    LoginData:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        token_type:
+          type: string
+          enum: [Bearer]
+          example: Bearer
+        expires_in:
+          type: integer
+          format: int64
+          example: 7200
+        user:
+          $ref: '#/components/schemas/User'
+
+    UserEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/User'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    LoginEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/LoginData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    LinkStatus:
+      type: string
+      enum: [ACTIVE, DISABLED, EXPIRED]
+
+    CreateLinkRequest:
+      type: object
+      required: [original_url]
+      properties:
+        original_url:
+          type: string
+          format: uri
+          description: 目标长链，需为合法的 `http://` 或 `https://` URL
+          example: https://github.com/RedrockTeam/redrock_backend_lesson
+        custom_code:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,16}$'
+          description: 可选自定义短码，禁止使用保留字 `api`、`healthz`
+          example: go2027
+        expire_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 可选过期时间（RFC 3339），为 `null` 或省略表示永不过期
+          example: '2027-03-01T00:00:00+08:00'
+
+    Link:
+      type: object
+      required:
+        - short_code
+        - short_url
+        - original_url
+        - status
+        - clicks
+        - created_at
+      properties:
+        short_code:
+          type: string
+          example: go2027
+        short_url:
+          type: string
+          format: uri
+          example: http://localhost:8080/go2027
+        original_url:
+          type: string
+          format: uri
+          example: https://github.com/RedrockTeam/redrock_backend_lesson
+        status:
+          $ref: '#/components/schemas/LinkStatus'
+        clicks:
+          type: integer
+          format: int64
+          example: 128
+        expire_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 过期时间，永不过期时可为 `null` 或省略
+          example: '2027-03-01T00:00:00+08:00'
+        created_at:
+          type: string
+          format: date-time
+          example: '2027-02-01T12:00:00+08:00'
+
+    HotLinkItem:
+      type: object
+      required: [short_code, original_url, clicks]
+      properties:
+        short_code:
+          type: string
+          example: go2027
+        original_url:
+          type: string
+          format: uri
+          example: https://github.com/RedrockTeam/redrock_backend_lesson
+        clicks:
+          type: integer
+          format: int64
+          example: 128
+
+    DailyStatItem:
+      type: object
+      required: [date, pv, uv]
+      properties:
+        date:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: 统计日期（YYYY-MM-DD）
+          example: '2027-02-01'
+        pv:
+          type: integer
+          format: int64
+          example: 42
+        uv:
+          type: integer
+          format: int64
+          example: 19
+
+    RefererStatItem:
+      type: object
+      required: [referer, count]
+      properties:
+        referer:
+          type: string
+          example: https://github.com
+        count:
+          type: integer
+          format: int64
+          example: 31
+
+    LinkStats:
+      type: object
+      required: [short_code, pv, uv]
+      properties:
+        short_code:
+          type: string
+          example: go2027
+        pv:
+          type: integer
+          format: int64
+          example: 128
+        uv:
+          type: integer
+          format: int64
+          example: 54
+        daily_series:
+          type: array
+          description: 可选自由拓展字段：按日 PV/UV 趋势序列
+          items:
+            $ref: '#/components/schemas/DailyStatItem'
+        top_referers:
+          type: array
+          description: 可选自由拓展字段：Top 来源 Referer 分布（配合异步访问日志采集实现）
+          items:
+            $ref: '#/components/schemas/RefererStatItem'
+
+    LinkEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/Link'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    LinkPageData:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Link'
+        total:
+          type: integer
+          format: int64
+          example: 1
+        page:
+          type: integer
+          format: int32
+          example: 1
+        page_size:
+          type: integer
+          format: int32
+          example: 20
+
+    LinkPageEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/LinkPageData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    HotLinkListData:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/HotLinkItem'
+
+    HotLinkListEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/HotLinkListData'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+    LinkStatsEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/LinkStats'
+        request_id:
+          type: string
+          example: req_01JABC123XYZ
+
+  responses:
+    BadRequest400:
+      description: 参数校验失败（URL 非法、格式错误或保留字冲突，参考业务码 40001）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40001
+            message: invalid url or reserved short code
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Unauthorized401:
+      description: 未登录、凭证失效或账号密码错误（参考业务码 40101）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40101
+            message: unauthorized or invalid credentials
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Forbidden403:
+      description: 无权访问（仅短链创建者可停用/删除或查看统计，参考业务码 40301）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40301
+            message: permission denied
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    NotFound404:
+      description: 资源不存在（参考业务码 40401）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40401
+            message: resource not found
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Conflict40901Username:
+      description: 用户名已存在（参考业务码 40901）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40901
+            message: username already exists
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    Conflict40901Code:
+      description: 自定义短码已被占用（参考业务码 40901）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 40901
+            message: custom_code already exists
+            data: {}
+            request_id: req_01JABC123XYZ
+
+    InternalError500:
+      description: 服务端内部异常（参考业务码 50000，严禁向客户端泄露 SQL 原文或堆栈）
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/X-Request-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: 50000
+            message: internal server error
+            data: {}
+            request_id: req_01JABC123XYZ
